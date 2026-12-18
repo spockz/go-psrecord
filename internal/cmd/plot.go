@@ -1,4 +1,5 @@
 // This file parses recording CSV files and renders CPU and memory charts in graphical or terminal form.
+
 package cmd
 
 import (
@@ -135,11 +136,11 @@ func parsePlotData(input string) (PlotData, error) {
 }
 
 func parseCSVRecordsFromFile(path string) ([][]string, error) {
-	file, err := os.Open(path)
+	file, err := os.Open(path) //nolint:gosec // user explicitly supplies CSV input paths via --input
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 
 	reader := csv.NewReader(file)
 	reader.TrimLeadingSpace = true
@@ -340,7 +341,7 @@ func saveCombinedPlot(data Plot, path, extension string) error {
 		row[0].Draw(canvases[i][0])
 	}
 
-	file, err := os.Create(path)
+	file, err := os.Create(path) //nolint:gosec // user explicitly supplies chart output path via --output
 	if err != nil {
 		return fmt.Errorf("create combined chart %q: %w", path, err)
 	}
@@ -459,45 +460,52 @@ func newMetricPlot(data Plot, metric plotMetric) (*plot.Plot, error) {
 	return chart, nil
 }
 
+func metricRecordValue(record PlotRecord, metric plotMetric) float64 {
+	switch metric {
+	case memoryMetric:
+		return record.CurrentMemReal
+	case iowaitMetric:
+		return record.Iowait
+	default:
+		return record.CurrentCPU
+	}
+}
+
+func consoleSeriesForMetric(data Plot, metric plotMetric) ([][]float64, []string) {
+	values := make([][]float64, 0, len(data.plots))
+	legends := make([]string, 0, len(data.plots))
+	for _, plotData := range data.plots {
+		if metric == ioMetric {
+			if !plotData.HasIO {
+				continue
+			}
+			reads := make([]float64, 0, len(plotData.Records))
+			writes := make([]float64, 0, len(plotData.Records))
+			for _, record := range plotData.Records {
+				reads = append(reads, bytesToMegabytes(record.ReadBytes))
+				writes = append(writes, bytesToMegabytes(record.WriteBytes))
+			}
+			values = append(values, reads, writes)
+			legends = append(legends, plotData.Name+" read", plotData.Name+" write")
+			continue
+		}
+		if metric == iowaitMetric && !plotData.HasIowait {
+			continue
+		}
+		series := make([]float64, 0, len(plotData.Records))
+		for _, record := range plotData.Records {
+			series = append(series, metricRecordValue(record, metric))
+		}
+		values = append(values, series)
+		legends = append(legends, plotData.Name)
+	}
+	return values, legends
+}
+
 func doPlotConsole(data Plot) error {
 	width, height := tryGetConsoleSize()
 	for _, metric := range plotMetricsForData(data) {
-		values := make([][]float64, 0, len(data.plots))
-		legends := make([]string, 0, len(data.plots))
-		for _, plotData := range data.plots {
-			if metric == ioMetric {
-				if !plotData.HasIO {
-					continue
-				}
-				reads := make([]float64, 0, len(plotData.Records))
-				writes := make([]float64, 0, len(plotData.Records))
-				for _, record := range plotData.Records {
-					reads = append(reads, bytesToMegabytes(record.ReadBytes))
-					writes = append(writes, bytesToMegabytes(record.WriteBytes))
-				}
-				values = append(values, reads, writes)
-				legends = append(legends, plotData.Name+" read", plotData.Name+" write")
-				continue
-			}
-			if metric == iowaitMetric && !plotData.HasIowait {
-				continue
-			}
-			series := make([]float64, 0, len(plotData.Records))
-			for _, record := range plotData.Records {
-				var value float64
-				switch metric {
-				case memoryMetric:
-					value = record.CurrentMemReal
-				case iowaitMetric:
-					value = record.Iowait
-				default:
-					value = record.CurrentCPU
-				}
-				series = append(series, value)
-			}
-			values = append(values, series)
-			legends = append(legends, plotData.Name)
-		}
+		values, legends := consoleSeriesForMetric(data, metric)
 		graph := asciigraph.PlotMany(values,
 			asciigraph.Precision(2),
 			asciigraph.SeriesColors(asciiGraphColors...),

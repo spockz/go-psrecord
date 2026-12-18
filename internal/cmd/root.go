@@ -1,4 +1,4 @@
-// This file defines the shared CLI root so record and plot expose one consistent executable.
+// Package cmd implements the psrecord CLI root, record, and plot commands.
 package cmd
 
 import (
@@ -18,6 +18,7 @@ var rootCmd = &cobra.Command{
 Use "psrecord record --help" or "psrecord plot --help" for command-specific options.`,
 }
 
+// Execute runs the root psrecord command and exits non-zero on error.
 func Execute() {
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, err)

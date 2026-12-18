@@ -57,7 +57,9 @@ func TestRunRecordWithCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	records, err := csv.NewReader(file).ReadAll()
-	file.Close()
+	if closeErr := file.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

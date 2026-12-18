@@ -1,4 +1,5 @@
 // This file owns process sampling and CSV recording so the CLI can monitor an existing process or a command it starts.
+
 package cmd
 
 import (
@@ -7,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -14,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/shirou/gopsutil/v4/process"
 	"github.com/spf13/cobra"
 )
@@ -90,7 +93,7 @@ func init() {
 	rootCmd.AddCommand(recordCmd)
 }
 
-func runRecord(parent context.Context, config recordConfig) error {
+func runRecord(parent context.Context, config recordConfig) (retErr error) {
 	if err := validateRecordConfig(config); err != nil {
 		return err
 	}
@@ -99,7 +102,11 @@ func runRecord(parent context.Context, config recordConfig) error {
 	if err != nil {
 		return fmt.Errorf("create log file %q: %w", config.LogFile, err)
 	}
-	defer output.Close()
+	defer func() {
+		if closeErr := output.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close log file %q: %w", config.LogFile, closeErr)
+		}
+	}()
 
 	writer := csv.NewWriter(output)
 	if err := writeCSVHeader(writer, config.IncludeIO); err != nil {
@@ -120,58 +127,64 @@ func runRecord(parent context.Context, config recordConfig) error {
 	if config.ExecString == "" {
 		return finishRecording(measure(recordContext, writer, config, config.PID))
 	}
-
 	if config.PID == 0 {
-		command := exec.CommandContext(recordContext, "sh", "-c", config.ExecString)
-		if err := command.Start(); err != nil {
-			return fmt.Errorf("start command: %w", err)
-		}
-
-		measurementErrors := make(chan error, 1)
-		go func() { measurementErrors <- measure(recordContext, writer, config, command.Process.Pid) }()
-		commandErr := command.Wait()
-		if err := commandError(commandErr, recordContext); err != nil {
-			cancel()
-			<-measurementErrors
-			return err
-		}
-		cancel()
-		measurementErr := <-measurementErrors
-		if errors.Is(measurementErr, errProcessNotFound) {
-			return nil
-		}
-		return finishRecording(measurementErr)
+		return recordSpawnedCommand(recordContext, cancel, writer, config)
 	}
+	return recordWatchedPIDWithCommand(recordContext, cancel, writer, config)
+}
 
-	measurementErrors := make(chan error, 1)
-	go func() { measurementErrors <- measure(recordContext, writer, config, config.PID) }()
-
-	if err := waitFor(recordContext, config.FramingTime); err != nil {
-		cancel()
-		<-measurementErrors
-		return finishRecording(err)
-	}
-
-	command := exec.CommandContext(recordContext, "sh", "-c", config.ExecString)
+func startExecCommand(ctx context.Context, execString string) (*exec.Cmd, error) {
+	command := exec.CommandContext(ctx, "sh", "-c", execString) //nolint:gosec // user explicitly supplies the command via --exec
 	if err := command.Start(); err != nil {
-		cancel()
-		<-measurementErrors
-		return fmt.Errorf("start command: %w", err)
+		return nil, fmt.Errorf("start command: %w", err)
 	}
-	commandErr := command.Wait()
-	if err := commandError(commandErr, recordContext); err != nil {
-		cancel()
-		<-measurementErrors
+	return command, nil
+}
+
+func stopAndDrain(cancel context.CancelFunc, measurementErrors <-chan error) error {
+	cancel()
+	return finishRecording(<-measurementErrors)
+}
+
+func recordSpawnedCommand(ctx context.Context, cancel context.CancelFunc, writer *csv.Writer, config recordConfig) error {
+	command, err := startExecCommand(ctx, config.ExecString)
+	if err != nil {
 		return err
 	}
 
-	if err := waitFor(recordContext, config.FramingTime); err != nil && !isContextStop(err) {
-		cancel()
-		<-measurementErrors
-		return finishRecording(err)
+	measurementErrors := make(chan error, 1)
+	go func() { measurementErrors <- measure(ctx, writer, config, command.Process.Pid) }()
+	if cmdErr := commandError(ctx, command.Wait()); cmdErr != nil {
+		return errors.Join(cmdErr, stopAndDrain(cancel, measurementErrors))
 	}
 	cancel()
-	return finishRecording(<-measurementErrors)
+	measurementErr := <-measurementErrors
+	if errors.Is(measurementErr, errProcessNotFound) {
+		return nil
+	}
+	return finishRecording(measurementErr)
+}
+
+func recordWatchedPIDWithCommand(ctx context.Context, cancel context.CancelFunc, writer *csv.Writer, config recordConfig) error {
+	measurementErrors := make(chan error, 1)
+	go func() { measurementErrors <- measure(ctx, writer, config, config.PID) }()
+
+	if err := waitFor(ctx, config.FramingTime); err != nil {
+		return errors.Join(finishRecording(err), stopAndDrain(cancel, measurementErrors))
+	}
+
+	command, err := startExecCommand(ctx, config.ExecString)
+	if err != nil {
+		return errors.Join(err, stopAndDrain(cancel, measurementErrors))
+	}
+	if cmdErr := commandError(ctx, command.Wait()); cmdErr != nil {
+		return errors.Join(cmdErr, stopAndDrain(cancel, measurementErrors))
+	}
+
+	if err := waitFor(ctx, config.FramingTime); err != nil && !isContextStop(err) {
+		return errors.Join(finishRecording(err), stopAndDrain(cancel, measurementErrors))
+	}
+	return stopAndDrain(cancel, measurementErrors)
 }
 
 func validateRecordConfig(config recordConfig) error {
@@ -217,7 +230,7 @@ func measure(ctx context.Context, writer *csv.Writer, config recordConfig, watch
 	for {
 		if err := ctx.Err(); err != nil {
 			writer.Flush()
-			return nil
+			return err
 		}
 
 		sampleStarted := time.Now()
@@ -238,44 +251,57 @@ func measure(ctx context.Context, writer *csv.Writer, config recordConfig, watch
 		previousByPID = stats.PerPID
 		previousAt = sampleStarted
 
-		row := []string{
-			floatToString(time.Since(start).Seconds()),
-			strconv.Itoa(stats.NProcesses),
-			floatToString(cpuPercent),
-			floatToString(bytesToMegabytes(stats.MemoryRSS)),
-			floatToString(bytesToMegabytes(stats.MemoryVirtual)),
-		}
-		if config.IncludeIO {
-			row = append(row,
-				strconv.FormatUint(stats.ReadCount, 10),
-				strconv.FormatUint(stats.WriteCount, 10),
-				strconv.FormatUint(stats.ReadBytes, 10),
-				strconv.FormatUint(stats.WriteBytes, 10),
-				floatToString(iowaitPercent),
-			)
-		}
-		if err := writer.Write(row); err != nil {
-			return fmt.Errorf("write measurement: %w", err)
-		}
-		writer.Flush()
-		if err := writer.Error(); err != nil {
-			return fmt.Errorf("flush measurement: %w", err)
+		if err := writeMeasurementRow(writer, config, time.Since(start).Seconds(), stats, cpuPercent, iowaitPercent); err != nil {
+			return err
 		}
 		sampleCount++
 
 		if err := waitFor(ctx, config.Interval-time.Since(sampleStarted)); err != nil {
-			if isContextStop(err) {
-				return nil
-			}
-			return err
+			return finishRecording(err)
 		}
 	}
 }
 
+func writeMeasurementRow(writer *csv.Writer, config recordConfig, elapsed float64, stats processStats, cpuPercent, iowaitPercent float64) error {
+	row := []string{
+		floatToString(elapsed),
+		strconv.Itoa(stats.NProcesses),
+		floatToString(cpuPercent),
+		floatToString(bytesToMegabytes(stats.MemoryRSS)),
+		floatToString(bytesToMegabytes(stats.MemoryVirtual)),
+	}
+	if config.IncludeIO {
+		row = append(row,
+			strconv.FormatUint(stats.ReadCount, 10),
+			strconv.FormatUint(stats.WriteCount, 10),
+			strconv.FormatUint(stats.ReadBytes, 10),
+			strconv.FormatUint(stats.WriteBytes, 10),
+			floatToString(iowaitPercent),
+		)
+	}
+	if err := writer.Write(row); err != nil {
+		return fmt.Errorf("write measurement: %w", err)
+	}
+	writer.Flush()
+	if err := writer.Error(); err != nil {
+		return fmt.Errorf("flush measurement: %w", err)
+	}
+	return nil
+}
+
+func totalCPUTime(times *cpu.TimesStat) float64 {
+	return times.User + times.System + times.Idle + times.Nice +
+		times.Iowait + times.Irq + times.Softirq + times.Steal +
+		times.Guest + times.GuestNice
+}
+
 func collectProcessStats(pid int, includeChildren, includeIO bool) (processStats, error) {
+	if pid <= 0 || pid > math.MaxInt32 {
+		return processStats{}, fmt.Errorf("%w: invalid pid %d", errProcessNotFound, pid)
+	}
 	pr, err := process.NewProcess(int32(pid))
 	if err != nil {
-		return processStats{}, fmt.Errorf("%w: create process handle for %d: %v", errProcessNotFound, pid, err)
+		return processStats{}, fmt.Errorf("%w: create process handle for %d: %w", errProcessNotFound, pid, err)
 	}
 	return collectProcessStatsFor(pr, includeChildren, includeIO, make(map[int32]struct{}))
 }
@@ -288,27 +314,28 @@ func collectProcessStatsFor(pr *process.Process, includeChildren, includeIO bool
 
 	cpuTimes, err := pr.Times()
 	if err != nil {
-		return processStats{}, fmt.Errorf("%w: read CPU time for process %d: %v", errProcessNotFound, pr.Pid, err)
+		return processStats{}, fmt.Errorf("%w: read CPU time for process %d: %w", errProcessNotFound, pr.Pid, err)
 	}
 	memory, err := pr.MemoryInfo()
 	if err != nil {
-		return processStats{}, fmt.Errorf("%w: read memory for process %d: %v", errProcessNotFound, pr.Pid, err)
+		return processStats{}, fmt.Errorf("%w: read memory for process %d: %w", errProcessNotFound, pr.Pid, err)
 	}
 
+	cpuTotal := totalCPUTime(cpuTimes)
 	stats := processStats{
-		CPUTime:       cpuTimes.Total(),
+		CPUTime:       cpuTotal,
 		IowaitTime:    cpuTimes.Iowait,
 		NProcesses:    1,
 		MemoryRSS:     memory.RSS,
 		MemoryVirtual: memory.VMS,
 		PerPID: map[int32]pidTimes{
-			pr.Pid: {CPUTime: cpuTimes.Total(), IowaitTime: cpuTimes.Iowait},
+			pr.Pid: {CPUTime: cpuTotal, IowaitTime: cpuTimes.Iowait},
 		},
 	}
 	if includeIO {
-		ioCounters, err := pr.IOCounters()
-		if err != nil {
-			return processStats{}, fmt.Errorf("read I/O counters for process %d: %w", pr.Pid, err)
+		ioCounters, ioErr := pr.IOCounters()
+		if ioErr != nil {
+			return processStats{}, fmt.Errorf("read I/O counters for process %d: %w", pr.Pid, ioErr)
 		}
 		stats.ReadCount = ioCounters.ReadCount
 		stats.WriteCount = ioCounters.WriteCount
@@ -321,11 +348,14 @@ func collectProcessStatsFor(pr *process.Process, includeChildren, includeIO bool
 	}
 	children, err := pr.Children()
 	if err != nil {
-		return stats, nil
+		if errors.Is(err, process.ErrorProcessNotRunning) {
+			return processStats{}, fmt.Errorf("%w: list children for process %d: %w", errProcessNotFound, pr.Pid, err)
+		}
+		return processStats{}, fmt.Errorf("list children for process %d: %w", pr.Pid, err)
 	}
 	for _, child := range children {
-		childStats, err := collectProcessStatsFor(child, true, includeIO, seen)
-		if err != nil {
+		childStats, childErr := collectProcessStatsFor(child, true, includeIO, seen)
+		if childErr != nil {
 			continue
 		}
 		stats.CPUTime += childStats.CPUTime
@@ -338,9 +368,6 @@ func collectProcessStatsFor(pr *process.Process, includeChildren, includeIO bool
 		stats.ReadBytes += childStats.ReadBytes
 		stats.WriteBytes += childStats.WriteBytes
 		maps.Copy(stats.PerPID, childStats.PerPID)
-		for childPID, times := range childStats.PerPID {
-			stats.PerPID[childPID] = times
-		}
 	}
 	return stats, nil
 }
@@ -399,7 +426,7 @@ func waitFor(ctx context.Context, duration time.Duration) error {
 	}
 }
 
-func commandError(err error, ctx context.Context) error {
+func commandError(ctx context.Context, err error) error {
 	if err == nil || isContextStop(err) || isContextStop(ctx.Err()) {
 		return nil
 	}

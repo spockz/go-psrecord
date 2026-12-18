@@ -103,10 +103,10 @@ func TestParsePlotData(t *testing.T) {
 		{"elapsed_time", "nproc", "cpu", "mem_real", "mem_virtual", "read_count", "write_count", "read_bytes", "write_bytes"},
 		{"0", "1", "2.5", "3", "4", "5", "6", "7", "8"},
 	}
-	if err := writer.WriteAll(rows); err != nil {
+	if err = writer.WriteAll(rows); err != nil {
 		t.Fatal(err)
 	}
-	if err := file.Close(); err != nil {
+	if err = file.Close(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -136,6 +136,24 @@ func TestValidatePlotLayout(t *testing.T) {
 	}
 }
 
+func assertFilesNonEmpty(t *testing.T, paths ...string) {
+	t.Helper()
+	for _, path := range paths {
+		if info, err := os.Stat(path); err != nil || info.Size() == 0 {
+			t.Errorf("output %q is missing or empty: %v", path, err)
+		}
+	}
+}
+
+func assertFilesMissing(t *testing.T, paths ...string) {
+	t.Helper()
+	for _, path := range paths {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("unexpected output %q: %v", path, err)
+		}
+	}
+}
+
 func TestPlotOutputNames(t *testing.T) {
 	directory := t.TempDir()
 	oldBase, oldPNG, oldSVG, oldLayout := outputBaseName, plotPNG, plotSVG, plotLayout
@@ -158,22 +176,14 @@ func TestPlotOutputNames(t *testing.T) {
 		if err := doPlotToFile(data); err != nil {
 			t.Fatalf("doPlotToFile returned an unexpected error: %v", err)
 		}
-		for _, path := range []string{
+		assertFilesNonEmpty(t,
 			filepath.Join(directory, "combined.png"),
 			filepath.Join(directory, "combined.svg"),
-		} {
-			if info, err := os.Stat(path); err != nil || info.Size() == 0 {
-				t.Errorf("output %q is missing or empty: %v", path, err)
-			}
-		}
-		for _, path := range []string{
+		)
+		assertFilesMissing(t,
 			filepath.Join(directory, "combined-memory.png"),
 			filepath.Join(directory, "combined-io.png"),
-		} {
-			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-				t.Errorf("unexpected separate output %q in combined layout: %v", path, err)
-			}
-		}
+		)
 	})
 
 	t.Run("separate", func(t *testing.T) {
@@ -184,7 +194,7 @@ func TestPlotOutputNames(t *testing.T) {
 		if err := doPlotToFile(data); err != nil {
 			t.Fatalf("doPlotToFile returned an unexpected error: %v", err)
 		}
-		for _, path := range []string{
+		assertFilesNonEmpty(t,
 			filepath.Join(directory, "usage.png"),
 			filepath.Join(directory, "usage-memory.png"),
 			filepath.Join(directory, "usage-io.png"),
@@ -193,10 +203,6 @@ func TestPlotOutputNames(t *testing.T) {
 			filepath.Join(directory, "usage-memory.svg"),
 			filepath.Join(directory, "usage-io.svg"),
 			filepath.Join(directory, "usage-iowait.svg"),
-		} {
-			if info, err := os.Stat(path); err != nil || info.Size() == 0 {
-				t.Errorf("output %q is missing or empty: %v", path, err)
-			}
-		}
+		)
 	})
 }
