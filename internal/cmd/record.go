@@ -6,6 +6,7 @@ import (
 	"encoding/csv"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -39,8 +40,14 @@ type recordConfig struct {
 	LogFile         string
 }
 
+type pidTimes struct {
+	CPUTime    float64
+	IowaitTime float64
+}
+
 type processStats struct {
 	CPUTime       float64
+	IowaitTime    float64
 	NProcesses    int
 	MemoryRSS     uint64
 	MemoryVirtual uint64
@@ -48,6 +55,7 @@ type processStats struct {
 	WriteCount    uint64
 	ReadBytes     uint64
 	WriteBytes    uint64
+	PerPID        map[int32]pidTimes
 }
 
 var errProcessNotFound = errors.New("process not found")
@@ -188,7 +196,7 @@ func validateRecordConfig(config recordConfig) error {
 func writeCSVHeader(writer *csv.Writer, includeIO bool) error {
 	header := []string{"elapsed_time", "nproc", "cpu", "mem_real", "mem_virtual"}
 	if includeIO {
-		header = append(header, "read_count", "write_count", "read_bytes", "write_bytes")
+		header = append(header, "read_count", "write_count", "read_bytes", "write_bytes", "iowait")
 	}
 	if err := writer.Write(header); err != nil {
 		return fmt.Errorf("write CSV header: %w", err)
@@ -202,7 +210,7 @@ func writeCSVHeader(writer *csv.Writer, includeIO bool) error {
 
 func measure(ctx context.Context, writer *csv.Writer, config recordConfig, watchPID int) error {
 	start := time.Now()
-	previousCPU := 0.0
+	var previousByPID map[int32]pidTimes
 	previousAt := time.Time{}
 	sampleCount := 0
 
@@ -223,13 +231,11 @@ func measure(ctx context.Context, writer *csv.Writer, config recordConfig, watch
 		}
 
 		cpuPercent := 0.0
+		iowaitPercent := 0.0
 		if !previousAt.IsZero() {
-			elapsed := sampleStarted.Sub(previousAt).Seconds()
-			if elapsed > 0 {
-				cpuPercent = (stats.CPUTime - previousCPU) / elapsed * 100
-			}
+			cpuPercent, iowaitPercent = computeUsagePercents(previousByPID, stats.PerPID, sampleStarted.Sub(previousAt).Seconds())
 		}
-		previousCPU = stats.CPUTime
+		previousByPID = stats.PerPID
 		previousAt = sampleStarted
 
 		row := []string{
@@ -245,6 +251,7 @@ func measure(ctx context.Context, writer *csv.Writer, config recordConfig, watch
 				strconv.FormatUint(stats.WriteCount, 10),
 				strconv.FormatUint(stats.ReadBytes, 10),
 				strconv.FormatUint(stats.WriteBytes, 10),
+				floatToString(iowaitPercent),
 			)
 		}
 		if err := writer.Write(row); err != nil {
@@ -288,7 +295,16 @@ func collectProcessStatsFor(pr *process.Process, includeChildren, includeIO bool
 		return processStats{}, fmt.Errorf("%w: read memory for process %d: %v", errProcessNotFound, pr.Pid, err)
 	}
 
-	stats := processStats{CPUTime: cpuTimes.Total(), NProcesses: 1, MemoryRSS: memory.RSS, MemoryVirtual: memory.VMS}
+	stats := processStats{
+		CPUTime:       cpuTimes.Total(),
+		IowaitTime:    cpuTimes.Iowait,
+		NProcesses:    1,
+		MemoryRSS:     memory.RSS,
+		MemoryVirtual: memory.VMS,
+		PerPID: map[int32]pidTimes{
+			pr.Pid: {CPUTime: cpuTimes.Total(), IowaitTime: cpuTimes.Iowait},
+		},
+	}
 	if includeIO {
 		ioCounters, err := pr.IOCounters()
 		if err != nil {
@@ -313,6 +329,7 @@ func collectProcessStatsFor(pr *process.Process, includeChildren, includeIO bool
 			continue
 		}
 		stats.CPUTime += childStats.CPUTime
+		stats.IowaitTime += childStats.IowaitTime
 		stats.NProcesses += childStats.NProcesses
 		stats.MemoryRSS += childStats.MemoryRSS
 		stats.MemoryVirtual += childStats.MemoryVirtual
@@ -320,8 +337,30 @@ func collectProcessStatsFor(pr *process.Process, includeChildren, includeIO bool
 		stats.WriteCount += childStats.WriteCount
 		stats.ReadBytes += childStats.ReadBytes
 		stats.WriteBytes += childStats.WriteBytes
+		maps.Copy(stats.PerPID, childStats.PerPID)
+		for childPID, times := range childStats.PerPID {
+			stats.PerPID[childPID] = times
+		}
 	}
 	return stats, nil
+}
+
+func computeUsagePercents(previous, current map[int32]pidTimes, elapsedSeconds float64) (float64, float64) {
+	if elapsedSeconds <= 0 {
+		return 0, 0
+	}
+	var cpuDelta, iowaitDelta float64
+	for pid, cur := range current {
+		prev, existed := previous[pid]
+		if !existed {
+			cpuDelta += cur.CPUTime
+			iowaitDelta += cur.IowaitTime
+			continue
+		}
+		cpuDelta += cur.CPUTime - prev.CPUTime
+		iowaitDelta += cur.IowaitTime - prev.IowaitTime
+	}
+	return cpuDelta / elapsedSeconds * 100, iowaitDelta / elapsedSeconds * 100
 }
 
 func extractCPUTimeAndMemoryFromProcess(pid int, includeChildren bool) (float64, int, uint64, error) {

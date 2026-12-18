@@ -36,8 +36,10 @@ psrecord record --exec 'myexpensiveprogram.sh' --interval 1s --log-file run.csv
 psrecord plot --input run.csv --png --svg --console --output run
 ```
 
-This writes `run.png` and `run.svg` for CPU usage, plus
-`run-memory.png` and `run-memory.svg` for resident memory in MB.
+This writes combined (stacked) `run.png` and `run.svg` charts with aligned X axes
+for CPU, resident memory in MB, and (when recorded with `--include-io`) I/O in
+MB and I/O wait (%). Pass `--layout separate` to write one file per metric
+instead (`run.png`, `run-memory.png`, `run-io.png`, and `run-iowait.png`).
 
 ### Watch an existing process during a benchmark
 
@@ -75,12 +77,29 @@ psrecord record --pid "$server_pid" --duration 30s --interval 500ms --log-file s
 ```
 
 The CSV always contains elapsed time, process count, CPU percentage, resident
-memory in MB, and virtual memory in MB. `--include-io` adds read/write counts
-and byte totals.
+memory in MB, and virtual memory in MB. `--include-io` appends read/write
+counts, byte totals, and per-process `iowait` percentage. Plotting accepts
+5-column, 9-column (legacy Python `psrecord --include-io`), and 10-column CSVs.
 
 ## Example Outputs
 
-Generated from the sample recordings in [docs/examples/](docs/examples/):
+Generated from the sample recordings in [docs/examples/](docs/examples/).
+
+### Single run (with I/O)
+
+```sh
+psrecord plot --input docs/examples/single.csv --png --svg --output docs/examples/single
+```
+
+PNG (`docs/examples/single.png`):
+
+![Single run CPU, memory, and I/O usage (PNG)](docs/examples/single.png)
+
+SVG (`docs/examples/single.svg`):
+
+![Single run CPU, memory, and I/O usage (SVG)](docs/examples/single.svg)
+
+### Comparing multiple runs
 
 ```sh
 psrecord plot \
@@ -89,25 +108,13 @@ psrecord plot \
   --png --svg --output docs/examples/comparison
 ```
 
-### PNG
+PNG (`docs/examples/comparison.png`):
 
-CPU usage (`docs/examples/comparison.png`):
+![CPU and memory usage comparison (PNG)](docs/examples/comparison.png)
 
-![CPU usage comparison (PNG)](docs/examples/comparison.png)
+SVG (`docs/examples/comparison.svg`):
 
-Memory usage (`docs/examples/comparison-memory.png`):
-
-![Memory usage comparison (PNG)](docs/examples/comparison-memory.png)
-
-### SVG
-
-CPU usage (`docs/examples/comparison.svg`):
-
-![CPU usage comparison (SVG)](docs/examples/comparison.svg)
-
-Memory usage (`docs/examples/comparison-memory.svg`):
-
-![Memory usage comparison (SVG)](docs/examples/comparison-memory.svg)
+![CPU and memory usage comparison (SVG)](docs/examples/comparison.svg)
 
 ## Development
 

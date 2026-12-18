@@ -61,10 +61,10 @@ func TestRunRecordWithCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(records) < 2 || len(records[0]) != 9 || len(records[1]) != 9 {
+	if len(records) < 2 || len(records[0]) != 10 || len(records[1]) != 10 {
 		t.Fatalf("recorded CSV has unexpected shape: %#v", records)
 	}
-	if records[0][0] != "elapsed_time" || records[0][5] != "read_count" {
+	if records[0][0] != "elapsed_time" || records[0][5] != "read_count" || records[0][9] != "iowait" {
 		t.Fatalf("recorded CSV has unexpected header: %v", records[0])
 	}
 }
@@ -104,4 +104,34 @@ func TestValidateRecordConfig(t *testing.T) {
 	if err := validateRecordConfig(recordConfig{ExecString: "true", FramingTime: time.Second, LogFile: "out.csv"}); err == nil {
 		t.Fatal("validateRecordConfig accepted framing-time without a watched PID")
 	}
+}
+
+func TestComputeUsagePercents(t *testing.T) {
+	t.Run("exited child does not produce negative usage", func(t *testing.T) {
+		previous := map[int32]pidTimes{
+			1: {CPUTime: 1.0, IowaitTime: 0.5},
+			2: {CPUTime: 5.0, IowaitTime: 2.0}, // exited before next sample
+		}
+		current := map[int32]pidTimes{
+			1: {CPUTime: 1.5, IowaitTime: 0.75},
+		}
+		cpu, iowait := computeUsagePercents(previous, current, 1.0)
+		if cpu != 50 || iowait != 25 {
+			t.Fatalf("computeUsagePercents() = (cpu=%v, iowait=%v), want (50, 25)", cpu, iowait)
+		}
+	})
+
+	t.Run("new child contributes accumulated time", func(t *testing.T) {
+		previous := map[int32]pidTimes{
+			1: {CPUTime: 1.0, IowaitTime: 0.0},
+		}
+		current := map[int32]pidTimes{
+			1: {CPUTime: 1.25, IowaitTime: 0.0},
+			3: {CPUTime: 0.5, IowaitTime: 0.25},
+		}
+		cpu, iowait := computeUsagePercents(previous, current, 1.0)
+		if cpu != 75 || iowait != 25 {
+			t.Fatalf("computeUsagePercents() = (cpu=%v, iowait=%v), want (75, 25)", cpu, iowait)
+		}
+	})
 }
