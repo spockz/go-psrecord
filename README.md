@@ -1,63 +1,120 @@
+<!-- This file explains how to install and use the current Go implementation. -->
 # go-psrecord
 
+`go-psrecord` records CPU, memory, and optional I/O usage for a process or a
+command, then plots one or more CSV recordings as PNG, SVG, or terminal ASCII.
 
-## About
-Record and plot resource utilisation (CPU + memory for now) for a single process or multiple processes. 
-Supports rendering plots to SVG, PNG, and the console. 
+## Requirements
 
-
-Use cases:
-  1. Spawn and record and plot a single process to observe its resource usage, and plot into a single graph.
-  2. Spawn a benchmarking process and watch a running process (by PID) to observe the running process' resource usage under the benchmark, and plot into a single graph.
-  3. Run multiple benchmarks against multiple running instances and plot the recorded data from into a single graph allowing for easier comparison of differences.
-
-Inspired by the excellent `psrecord` of https://github.com/astrofrog/psrecord.
-
-Main differences:
-
-1. Split the recording of measurements and the plotting to allow for re-plotting at a later stage and for combining multiple recordings into a single graph;
-2. Available as a single dependency-free binary, through a port to go
+- Go 1.27.4 or newer
+- A Unix-like operating system for command execution and process signals
 
 ## Installation
 
-// todo: blurp on go get
+Install the latest version from the repository:
+
+```sh
+go install github.com/spockz/go-psrecord/cmd/psrecord@latest
+```
+
+To build the checkout instead:
+
+```sh
+go build -o psrecord ./cmd/psrecord
+```
+
+The resulting binary has no runtime dependency on Go or Python.
 
 ## Usage
 
+### Record and plot a command
 
-### Spawn and record and plot a single process to observe its resource usage, and plot into a single graph.
+Record a command until it exits, then render CPU and memory charts:
+
 ```sh
-> psrecord record --exec "myexpensiveprogram.sh" --duration 40s && psrecord --input myProgram:output.csv --png --svg --console
+psrecord record --exec 'myexpensiveprogram.sh' --interval 1s --log-file run.csv
+psrecord plot --input run.csv --png --svg --console --output run
 ```
 
+This writes `run.png` and `run.svg` for CPU usage, plus
+`run-memory.png` and `run-memory.svg` for resident memory in MB.
 
-### Spawn a benchmarking process and watch a running process (by PID) to observe the running process' resource usage under the benchmark, and plot into a single graph.
+### Watch an existing process during a benchmark
+
+Record one process while a separate benchmark runs. `--framing-time` records
+the watched process before and after the benchmark:
 
 ```sh
-> start-server &
-> serverPID=$!
-> psrecord record --exec "my-benchmark-command" --framing-time 1s --pid ${serverPID} && psrecord --input myProgram:output.csv --png --svg --console
+start-server &
+server_pid=$!
+psrecord record \
+  --pid "$server_pid" \
+  --exec 'my-benchmark-command' \
+  --framing-time 1s \
+  --include-children \
+  --include-io \
+  --log-file baseline.csv
 ```
 
-### Run multiple benchmarks against multiple running instances and plot the recorded data from into a single graph allowing for easier comparison of differences.
+### Compare multiple recordings
 
-We will first run a bunch of benchmarks against some different implementations.
-The measuring of the server PID will start 1 second before starting the benchmark and continue for 1s after the benchmark command is finished.
+Use `name:path` to control the legend label. The `--input` flag can be
+repeated:
 
 ```sh
-> start-server &
-> serverPID=$!
-> psrecord record --exec "my-benchmark-command" --framing-time 1s --pid ${serverPID} --log-file baseline.csv
+psrecord plot \
+  --input baseline:baseline.csv \
+  --input candidate:candidate.csv \
+  --png --svg --console --output comparison
 ```
 
-Let's start the second server and benchmark it with the same command. (Assuming the server is running on the same port, etc.)
+### Record an existing process for a fixed duration
+
 ```sh
-> start-server2 &
-> serverPID2=$!
-> psrecord record --exec "my-benchmark-command" --framing-time 1s --pid ${serverPID2} --log-file candidate.csv
+psrecord record --pid "$server_pid" --duration 30s --interval 500ms --log-file server.csv
 ```
 
-Finally plot the results of the two runs into a single, easily to interpret graph:
+The CSV always contains elapsed time, process count, CPU percentage, resident
+memory in MB, and virtual memory in MB. `--include-io` adds read/write counts
+and byte totals.
+
+## Example Outputs
+
+Generated from the sample recordings in [docs/examples/](docs/examples/):
+
 ```sh
-> psrecord plot --input baseline:baseline.csv --input candidate:candidate.csv --png --svg --console
+psrecord plot \
+  --input baseline:docs/examples/baseline.csv \
+  --input candidate:docs/examples/candidate.csv \
+  --png --svg --output docs/examples/comparison
+```
+
+### PNG
+
+CPU usage (`docs/examples/comparison.png`):
+
+![CPU usage comparison (PNG)](docs/examples/comparison.png)
+
+Memory usage (`docs/examples/comparison-memory.png`):
+
+![Memory usage comparison (PNG)](docs/examples/comparison-memory.png)
+
+### SVG
+
+CPU usage (`docs/examples/comparison.svg`):
+
+![CPU usage comparison (SVG)](docs/examples/comparison.svg)
+
+Memory usage (`docs/examples/comparison-memory.svg`):
+
+![Memory usage comparison (SVG)](docs/examples/comparison-memory.svg)
+
+## Development
+
+Use the repository's pinned toolchain and temporary caches when needed:
+
+```sh
+go test ./...
+go vet ./...
+go fix ./...
 ```

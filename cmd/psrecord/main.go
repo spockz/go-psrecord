@@ -1,7 +1,8 @@
+// This file is the minimal executable entry point for the psrecord CLI.
 package main
 
 import (
-	"com/github/spockz/go-psrecord/app/cmd"
+	"github.com/spockz/go-psrecord/internal/cmd"
 )
 
 //
